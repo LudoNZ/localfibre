@@ -407,37 +407,3 @@ export function checklistFor(type: MachineType | undefined, model: MachineModel 
 export function machineLabel(machine: Pick<SewingMachine, "number" | "brand" | "model">) {
   return `#${machine.number} ${[machine.brand, machine.model].filter(Boolean).join(" ")}`.trim()
 }
-
-/** Pre-written "your sewing machine is ready" email, as a mailto: link */
-export function machineReadyMailto(machine: SewingMachine, recipient: MachineRecipient) {
-  const firstName = recipient.fullName.split(/\s+/)[0]
-  const details = [
-    `Machine: ${machineLabel(machine)}`,
-    machine.condition && `Condition: ${machine.condition}/5 (${MACHINE_CONDITION_LABELS[machine.condition]})`,
-    machine.serialNumber && `Serial number: ${machine.serialNumber}`,
-    machine.comesWith?.length && `Comes with: ${machine.comesWith.join(", ")}`,
-    machine.notes && `Notes: ${machine.notes}`,
-  ].filter(Boolean)
-
-  // Photo URLs are long and some mail apps truncate long mailto links
-  const photos = machine.photos.length
-    ? ["", "Photos:", ...machine.photos.slice(0, 3)]
-    : []
-
-  const body = [
-    `Kia ora ${firstName},`,
-    "",
-    `Great news, your sewing machine${recipient.groupName ? ` for ${recipient.groupName}` : ""} is ready!`,
-    "",
-    ...details,
-    ...photos,
-    "",
-    "Pickup is in West Auckland. Please reply to this email to arrange a time that suits you to collect it.",
-    "",
-    "Ngā mihi,",
-    "Local Fibre",
-  ].join("\n")
-
-  const subject = "Your sewing machine is ready – Local Fibre"
-  return `mailto:${recipient.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
-}

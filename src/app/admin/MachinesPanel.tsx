@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import EditModal from "@/components/ui/EditModal";
 import {
@@ -13,12 +13,20 @@ import {
   WorkshopStatus,
   isAwaitingParts,
   isoToDay,
+  MachineRecipient,
   machineLabel,
-  machineReadyMailto,
   openServiceParts,
   serviceSummary,
 } from "@/lib/sewingMachines";
 import { FundingPool, Purchase } from "@/lib/funding";
+import {
+  DEFAULT_MACHINE_READY_TEMPLATE,
+  EmailTemplate,
+  copyText,
+  machineReadyEmail,
+  machineReadyMailto,
+} from "@/lib/emailTemplates";
+import EmailTemplateEditor from "./EmailTemplateEditor";
 import ServicePanel from "./ServiceModal";
 import { today } from "./csv";
 import AssignFields from "./AssignFields";
@@ -90,8 +98,17 @@ export default function MachinesPanel({ user }: { user: User | null }) {
   // Assign modal
   const [assigning, setAssigning] = useState<SewingMachine | null>(null);
   const [assignChoice, setAssignChoice] = useState<AssignChoice>({ mode: "none" });
-  const [assignedEmail, setAssignedEmail] = useState<{ name: string; href: string | null } | null>(null);
+  const [assignedEmail, setAssignedEmail] = useState<{ machine: SewingMachine; recipient: MachineRecipient } | null>(
+    null
+  );
   const [saving, setSaving] = useState(false);
+
+  // Wording of the "your machine is ready" email
+  const [emailTemplate, setEmailTemplate] = useState<EmailTemplate>(DEFAULT_MACHINE_READY_TEMPLATE);
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [templateKey, setTemplateKey] = useState(0);
+  const templateDirty = useRef(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const api = useAdminApi(user);
 
@@ -130,11 +147,51 @@ export default function MachinesPanel({ user }: { user: User | null }) {
     }
   }, [api]);
 
+  const loadEmailTemplate = useCallback(async () => {
+    try {
+      const data = await api("/api/email-templates");
+      setEmailTemplate(data.machineReady as EmailTemplate);
+    } catch {
+      // Keep the original wording rather than block the panel
+    }
+  }, [api]);
+
   useEffect(() => {
     loadData();
     loadLibrary();
     loadFunding();
-  }, [loadData, loadLibrary, loadFunding]);
+    loadEmailTemplate();
+  }, [loadData, loadLibrary, loadFunding, loadEmailTemplate]);
+
+  const openTemplate = () => {
+    templateDirty.current = false;
+    setTemplateKey((k) => k + 1);
+    setTemplateOpen(true);
+  };
+
+  const closeTemplate = () => {
+    if (templateDirty.current && !confirm("Close without saving your changes to the email?")) return;
+    setTemplateOpen(false);
+  };
+
+  const onTemplateDirty = useCallback((dirty: boolean) => {
+    templateDirty.current = dirty;
+  }, []);
+
+  // Copy the finished message (no subject), e.g. to paste into a text or Messenger
+  const copyMessage = async (key: string, machine: SewingMachine, recipient: MachineRecipient) => {
+    const { body } = machineReadyEmail(machine, recipient, emailTemplate);
+    if (await copyText(body)) {
+      setCopiedId(key);
+      setTimeout(() => setCopiedId((id) => (id === key ? null : id)), 2500);
+    } else {
+      setError("Couldn't copy the message. Try opening the email instead.");
+    }
+  };
+
+  // A real promised machine for the template preview, ready ones first
+  const sampleMachine =
+    machines.find((m) => m.recipient && m.status === "ready") ?? machines.find((m) => m.recipient) ?? null;
 
   // Renaming a brand or model also renames logged machines, so refresh both
   const reloadLibraryAndMachines = useCallback(async () => {
@@ -250,10 +307,10 @@ export default function MachinesPanel({ user }: { user: User | null }) {
             ? { ...assignChoice, applicationId: null, groupName: null }
             : null;
       if (recipient) {
-        // Only offer the "it's ready" email once the machine actually is
-        const href =
-          assigning.status === "ready" && recipient.email ? machineReadyMailto(assigning, recipient) : null;
-        setAssignedEmail({ name: recipient.fullName, href });
+        setAssignedEmail({
+          machine: assigning,
+          recipient,
+        });
       }
       await loadData();
     } catch (err) {
@@ -281,6 +338,9 @@ export default function MachinesPanel({ user }: { user: User | null }) {
         <div className={styles.headerActions}>
           <button className="btn-secondary" onClick={() => setLibraryOpen(true)}>
             Library
+          </button>
+          <button className="btn-secondary" onClick={openTemplate}>
+            Email wording
           </button>
           <button className="btn-primary" onClick={() => openForm(null)} disabled={!library.types.length}>
             Add Machine
@@ -483,10 +543,20 @@ export default function MachinesPanel({ user }: { user: User | null }) {
                         {machine.status === "ready" && machine.recipient && (
                           <>
                             {machine.recipient.email && (
-                              <a className="btn-primary" href={machineReadyMailto(machine, machine.recipient)}>
+                              <a
+                                className="btn-primary"
+                                href={machineReadyMailto(machine, machine.recipient, emailTemplate)}
+                              >
                                 Email recipient
                               </a>
                             )}
+                            <button
+                              className="btn-secondary"
+                              onClick={() => copyMessage(machine.id, machine, machine.recipient!)}
+                              aria-live="polite"
+                            >
+                              {copiedId === machine.id ? "✓ Copied" : "Copy message"}
+                            </button>
                             <button
                               className="btn-secondary"
                               onClick={() => setHandingOver({ machine, date: today() })}
@@ -640,13 +710,34 @@ export default function MachinesPanel({ user }: { user: User | null }) {
         {assignedEmail ? (
           <div className={styles.assignDone}>
             <p>
-              Assigned to <strong>{assignedEmail.name}</strong>.
+              Assigned to <strong>{assignedEmail.recipient.fullName}</strong>.
               {assignChoice.mode === "waiting" && " Their waiting list status is now “Contacted”."}
             </p>
-            {assignedEmail.href && (
-              <a className="btn-primary" href={assignedEmail.href}>
-                Open pre-written email
-              </a>
+            {/* Only offer the "it's ready" message once the machine actually is */}
+            {assignedEmail.machine.status === "ready" && (
+              <>
+                <div className={styles.assignDoneActions}>
+                  {assignedEmail.recipient.email && (
+                    <a
+                      className="btn-primary"
+                      href={machineReadyMailto(assignedEmail.machine, assignedEmail.recipient, emailTemplate)}
+                    >
+                      Open pre-written email
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => copyMessage("assigned", assignedEmail.machine, assignedEmail.recipient)}
+                    aria-live="polite"
+                  >
+                    {copiedId === "assigned" ? "✓ Copied" : "Copy message"}
+                  </button>
+                </div>
+                <button type="button" className={styles.textButton} onClick={openTemplate}>
+                  Change the wording of this email
+                </button>
+              </>
             )}
             <button type="button" className={styles.textButton} onClick={closeAssign}>
               Done
@@ -666,6 +757,24 @@ export default function MachinesPanel({ user }: { user: User | null }) {
             </button>
           </form>
         )}
+      </EditModal>
+
+      {/* Wording of the "your machine is ready" email */}
+      <EditModal isOpen={templateOpen} onClose={closeTemplate} title="Edit the “machine is ready” email" wide>
+        <EmailTemplateEditor
+          key={templateKey}
+          api={api}
+          template={emailTemplate}
+          sample={
+            assignedEmail ?? (sampleMachine ? { machine: sampleMachine, recipient: sampleMachine.recipient! } : null)
+          }
+          onSaved={(saved) => {
+            setEmailTemplate(saved);
+            setTemplateOpen(false);
+          }}
+          onCancel={closeTemplate}
+          onDirtyChange={onTemplateDirty}
+        />
       </EditModal>
     </div>
   );
