@@ -20,6 +20,16 @@ type Params = { params: Promise<{ id: string }> }
 // Thrown inside transactions to return a 400 with a readable message
 class ActionError extends Error {}
 
+/** Koha from a request body: no pool when there's none, an error when it's incomplete */
+function parseKoha(koha: unknown) {
+  if (!koha || typeof koha !== "object") return { kohaAmount: 0, poolRef: null }
+  const { amount, poolId } = koha as { amount?: unknown; poolId?: unknown }
+  const kohaAmount = typeof amount === "number" && isFinite(amount) ? Math.round(amount * 100) / 100 : 0
+  if (kohaAmount <= 0) throw new ActionError("Enter the koha amount")
+  if (typeof poolId !== "string" || !poolId) throw new ActionError("Choose which pool the koha goes into")
+  return { kohaAmount, poolRef: db.collection("fundingPools").doc(poolId) }
+}
+
 /** An application's update once this machine is no longer promised to them */
 function releaseMachine(app: FirebaseFirestore.DocumentData, machineId: string) {
   const machines = assignedMachines(app).filter((m) => m.id !== machineId)
@@ -125,7 +135,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
 
   try {
     const { id } = await params
-    const { action, applicationId, manual, date } = await request.json()
+    const { action, applicationId, manual, date, koha } = await request.json()
     const machineRef = db.collection("sewingMachines").doc(id)
 
     await db.runTransaction(async (tx) => {
@@ -210,7 +220,12 @@ export async function PATCH(request: NextRequest, { params }: Params) {
           throw new ActionError("The rehoming date can't be in the future")
         }
 
-        // Reads first: the application, and the other machines promised to them
+        // Koha given with the machine goes straight into the chosen funding pool
+        const { kohaAmount, poolRef } = parseKoha(koha)
+
+        // Reads first: the pool, the application, and the other machines promised to them
+        const pool = poolRef ? await tx.get(poolRef) : null
+        if (poolRef && !pool?.exists) throw new ActionError("Funding pool not found")
         const appRef = machine.recipient?.applicationId
           ? db.collection("sewingMachineApplications").doc(machine.recipient.applicationId)
           : null
@@ -220,12 +235,45 @@ export async function PATCH(request: NextRequest, { params }: Params) {
           others.map((m) => tx.get(db.collection("sewingMachines").doc(m.id)))
         )
 
-        tx.update(machineRef, { status: "repurposed", repurposedAt: handedOverAt ?? now, updatedAt: now })
+        tx.update(machineRef, {
+          status: "repurposed",
+          repurposedAt: handedOverAt ?? now,
+          koha: poolRef ? { amount: kohaAmount, poolId: poolRef.id, poolName: pool?.data()?.name ?? "" } : null,
+          updatedAt: now,
+        })
+        if (poolRef) tx.update(poolRef, { amount: FieldValue.increment(kohaAmount), updatedAt: now })
 
         // Collected once every machine they asked for has been rehomed with them
         const allRehomed = otherSnaps.every((snap) => snap.data()?.status === "repurposed")
         if (appRef && app && machinesStillNeeded(app) === 0 && allRehomed) {
           tx.update(appRef, { status: "collected", updatedAt: now })
+        }
+      } else if (action === "koha") {
+        // Add, change or remove koha on a machine that's already been rehomed
+        if (machine.status !== "repurposed") throw new ActionError("Only rehomed machines take koha here")
+        const { kohaAmount, poolRef } = parseKoha(koha)
+        const old = machine.koha as { amount: number; poolId: string } | null | undefined
+        const oldRef = old?.poolId ? db.collection("fundingPools").doc(old.poolId) : null
+
+        const [pool, oldPool] = await Promise.all([
+          poolRef ? tx.get(poolRef) : null,
+          oldRef ? tx.get(oldRef) : null,
+        ])
+        if (poolRef && !pool?.exists) throw new ActionError("Funding pool not found")
+
+        tx.update(machineRef, {
+          koha: poolRef ? { amount: kohaAmount, poolId: poolRef.id, poolName: pool?.data()?.name ?? "" } : null,
+          updatedAt: now,
+        })
+        // Take the old koha back out of its pool and put the new amount in, as one change when it's the same pool
+        if (oldRef && poolRef && oldRef.id === poolRef.id) {
+          const diff = Math.round((kohaAmount - (old?.amount ?? 0)) * 100) / 100
+          if (diff) tx.update(poolRef, { amount: FieldValue.increment(diff), updatedAt: now })
+        } else {
+          if (oldRef && oldPool?.exists && old?.amount) {
+            tx.update(oldRef, { amount: FieldValue.increment(-old.amount), updatedAt: now })
+          }
+          if (poolRef) tx.update(poolRef, { amount: FieldValue.increment(kohaAmount), updatedAt: now })
         }
       } else {
         throw new ActionError("Unknown action")

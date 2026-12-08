@@ -18,7 +18,7 @@ import {
   openServiceParts,
   serviceSummary,
 } from "@/lib/sewingMachines";
-import { FundingPool, Purchase } from "@/lib/funding";
+import { FundingPool, Purchase, money } from "@/lib/funding";
 import {
   DEFAULT_MACHINE_READY_TEMPLATE,
   EmailTemplate,
@@ -56,6 +56,26 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "repurposed", label: "Rehomed" },
 ];
 
+// "koha" adds or changes koha on a machine that's already rehomed
+type HandOver = {
+  mode: "rehome" | "koha";
+  machine: SewingMachine;
+  date: string;
+  koha: boolean;
+  kohaAmount: string;
+  kohaPoolId: string;
+};
+
+// The pool koha goes into by default: one named koha, otherwise the first donation pool
+const defaultKohaPool = (pools: FundingPool[]) => {
+  const active = pools.filter((p) => p.active);
+  return (
+    active.find((p) => /koha/i.test(p.name)) ??
+    active.find((p) => p.kind === "donation") ??
+    active[0]
+  );
+};
+
 // Promised to someone but not handed over yet
 const isAssigned = (m: SewingMachine) => !!m.recipient && m.status !== "repurposed";
 
@@ -89,7 +109,7 @@ export default function MachinesPanel({ user }: { user: User | null }) {
   const [editing, setEditing] = useState<SewingMachine | null>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [servicingId, setServicingId] = useState<string | null>(null);
-  const [handingOver, setHandingOver] = useState<{ machine: SewingMachine; date: string } | null>(null);
+  const [handingOver, setHandingOver] = useState<HandOver | null>(null);
 
   // Funding pools and purchases, for logging what servicing costs
   const [pools, setPools] = useState<FundingPool[]>([]);
@@ -232,18 +252,27 @@ export default function MachinesPanel({ user }: { user: User | null }) {
     }
   };
 
-  const handOver = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handOver = async (e: React.FormEvent | null, removeKoha = false) => {
+    e?.preventDefault();
     if (!handingOver) return;
     setSaving(true);
     setError("");
     try {
+      const koha =
+        handingOver.koha && !removeKoha
+          ? { amount: Number(handingOver.kohaAmount), poolId: handingOver.kohaPoolId }
+          : null;
       await api(`/api/machines/${handingOver.machine.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ action: "repurposed", date: handingOver.date }),
+        body: JSON.stringify(
+          handingOver.mode === "koha"
+            ? { action: "koha", koha }
+            : { action: "repurposed", date: handingOver.date, koha }
+        ),
       });
+      const gaveKoha = handingOver.koha || !!handingOver.machine.koha;
       setHandingOver(null);
-      await loadData();
+      await Promise.all([loadData(), gaveKoha ? loadFunding() : null]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update machine");
     } finally {
@@ -522,6 +551,7 @@ export default function MachinesPanel({ user }: { user: User | null }) {
                             {machine.recipient.applicationId ? "From the waiting list · " : ""}
                             Assigned {formatDate(machine.assignedAt)}
                             {machine.repurposedAt && ` · Rehomed ${formatDate(machine.repurposedAt)}`}
+                            {machine.koha && ` · Koha ${money(machine.koha.amount)}`}
                           </p>
                         </div>
                       )}
@@ -559,7 +589,16 @@ export default function MachinesPanel({ user }: { user: User | null }) {
                             </button>
                             <button
                               className="btn-secondary"
-                              onClick={() => setHandingOver({ machine, date: today() })}
+                              onClick={() =>
+                                setHandingOver({
+                                  mode: "rehome",
+                                  machine,
+                                  date: today(),
+                                  koha: false,
+                                  kohaAmount: "",
+                                  kohaPoolId: defaultKohaPool(pools)?.id ?? "",
+                                })
+                              }
                             >
                               Mark rehomed
                             </button>
@@ -568,6 +607,23 @@ export default function MachinesPanel({ user }: { user: User | null }) {
                         {machine.status === "servicing" && (
                           <button className="btn-secondary" onClick={() => setServicingId(machine.id)}>
                             Service
+                          </button>
+                        )}
+                        {handedOver && (
+                          <button
+                            className="btn-secondary"
+                            onClick={() =>
+                              setHandingOver({
+                                mode: "koha",
+                                machine,
+                                date: "",
+                                koha: true,
+                                kohaAmount: machine.koha ? String(machine.koha.amount) : "",
+                                kohaPoolId: machine.koha?.poolId ?? defaultKohaPool(pools)?.id ?? "",
+                              })
+                            }
+                          >
+                            {machine.koha ? "Edit koha" : "Add koha"}
                           </button>
                         )}
                         <button className="btn-secondary" onClick={() => openForm(machine)}>
@@ -638,29 +694,111 @@ export default function MachinesPanel({ user }: { user: User | null }) {
       <EditModal
         isOpen={!!handingOver}
         onClose={() => setHandingOver(null)}
-        title={handingOver ? `Rehome ${machineLabel(handingOver.machine)}` : "Rehome"}
+        title={
+          handingOver
+            ? `${handingOver.mode === "koha" ? "Koha for" : "Rehome"} ${machineLabel(handingOver.machine)}`
+            : "Rehome"
+        }
       >
         {handingOver && (
           <form onSubmit={handOver} className={`${adminStyles.form} ${styles.modalForm}`}>
             {error && <div className={adminStyles.error}>{error}</div>}
-            <p className={styles.hint}>
-              To <strong>{handingOver.machine.recipient?.fullName}</strong>. This adds it to the rehomed log.
-            </p>
-            <div className={adminStyles.formGroup}>
-              <label htmlFor="handover-date">Rehomed on</label>
-              <input
-                id="handover-date"
-                type="date"
-                value={handingOver.date}
-                min={isoToDay(handingOver.machine.createdAt)}
-                max={today()}
-                onChange={(e) => setHandingOver((h) => (h ? { ...h, date: e.target.value } : h))}
-                required
-              />
-            </div>
-            <button type="submit" className="btn-primary" disabled={saving || !handingOver.date}>
-              {saving ? "Saving..." : "Mark rehomed"}
+            {handingOver.mode === "koha" ? (
+              <p className={styles.hint}>
+                From <strong>{handingOver.machine.recipient?.fullName}</strong>, rehomed{" "}
+                {formatDate(handingOver.machine.repurposedAt)}. The amount is added to the pool you choose.
+              </p>
+            ) : (
+              <>
+                <p className={styles.hint}>
+                  To <strong>{handingOver.machine.recipient?.fullName}</strong>. This adds it to the rehomed log.
+                </p>
+                <div className={adminStyles.formGroup}>
+                  <label htmlFor="handover-date">Rehomed on</label>
+                  <input
+                    id="handover-date"
+                    type="date"
+                    value={handingOver.date}
+                    min={isoToDay(handingOver.machine.createdAt)}
+                    max={today()}
+                    onChange={(e) => setHandingOver((h) => (h ? { ...h, date: e.target.value } : h))}
+                    required
+                  />
+                </div>
+                <label className={`${adminStyles.formGroup} ${adminStyles.checkbox}`}>
+                  <input
+                    type="checkbox"
+                    checked={handingOver.koha}
+                    onChange={(e) => setHandingOver((h) => (h ? { ...h, koha: e.target.checked } : h))}
+                  />
+                  Koha given with this machine
+                </label>
+              </>
+            )}
+            {handingOver.koha && (
+              <>
+                <div className={adminStyles.formGroup}>
+                  <label htmlFor="handover-koha">Koha amount (NZD)</label>
+                  <input
+                    id="handover-koha"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    inputMode="decimal"
+                    placeholder="40"
+                    value={handingOver.kohaAmount}
+                    onChange={(e) => setHandingOver((h) => (h ? { ...h, kohaAmount: e.target.value } : h))}
+                    required
+                    autoFocus
+                  />
+                </div>
+                {pools.filter((p) => p.active || p.id === handingOver.machine.koha?.poolId).length === 0 ? (
+                  <p className={adminStyles.error}>Add a koha pool on the Funding tab first.</p>
+                ) : (
+                  <div className={adminStyles.formGroup}>
+                    <label htmlFor="handover-koha-pool">Goes into</label>
+                    <select
+                      id="handover-koha-pool"
+                      value={handingOver.kohaPoolId}
+                      onChange={(e) => setHandingOver((h) => (h ? { ...h, kohaPoolId: e.target.value } : h))}
+                      required
+                    >
+                      {pools
+                        .filter((p) => p.active || p.id === handingOver.machine.koha?.poolId)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} · {money(p.remaining)} available
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+              </>
+            )}
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={
+                saving ||
+                (handingOver.mode === "rehome" && !handingOver.date) ||
+                (handingOver.koha && (!(Number(handingOver.kohaAmount) > 0) || !handingOver.kohaPoolId))
+              }
+            >
+              {saving ? "Saving..." : handingOver.mode === "koha" ? "Save koha" : "Mark rehomed"}
             </button>
+            {handingOver.mode === "koha" && handingOver.machine.koha && (
+              <button
+                type="button"
+                className={styles.textButton}
+                disabled={saving}
+                onClick={() => {
+                  if (confirm(`Remove the ${money(handingOver.machine.koha!.amount)} koha? It comes back out of the pool.`))
+                    handOver(null, true);
+                }}
+              >
+                Remove koha
+              </button>
+            )}
           </form>
         )}
       </EditModal>

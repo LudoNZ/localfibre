@@ -297,6 +297,14 @@ export interface SewingMachine {
   createdAt: string | null
   assignedAt: string | null
   repurposedAt: string | null
+  // Koha given when it was rehomed, added to a funding pool
+  koha?: MachineKoha | null
+}
+
+export interface MachineKoha {
+  amount: number
+  poolId: string
+  poolName: string
 }
 
 // Free-text fields an admin can edit directly on a machine

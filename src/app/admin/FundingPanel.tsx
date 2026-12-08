@@ -309,6 +309,7 @@ export default function FundingPanel({ user }: { user: User | null }) {
             {pools.map((pool) => {
               const used = pool.amount ? Math.min(100, (pool.spent / pool.amount) * 100) : 0;
               const poolPurchases = purchases.filter((p) => p.poolId === pool.id);
+              const poolKoha = machines.filter((m) => m.koha?.poolId === pool.id);
               return (
                 <li key={pool.id} className={`${styles.poolCard} ${pool.active ? "" : styles.poolInactive}`}>
                   <div className={styles.machineTitleRow}>
@@ -337,6 +338,12 @@ export default function FundingPanel({ user }: { user: User | null }) {
                       </span>
                     )}
                   </p>
+                  {poolKoha.length > 0 && (
+                    <p className={styles.hint}>
+                      Includes {money(poolKoha.reduce((t, m) => t + (m.koha?.amount ?? 0), 0))} koha from{" "}
+                      {poolKoha.length} rehomed machine{poolKoha.length === 1 ? "" : "s"}
+                    </p>
+                  )}
                   <div className={styles.machineActions}>
                     <button
                       className="btn-secondary"
